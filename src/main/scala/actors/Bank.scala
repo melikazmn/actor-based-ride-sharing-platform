@@ -49,7 +49,11 @@ object Bank:
   ) extends Command
 
 
-  private final case class PendingTransfer(passengerId: Int, driverId: Int, amount: Double)
+  private final case class PendingTransfer(
+      passengerId: Int,
+      driverId: Int,
+      amount: Double
+  )
 
   def apply(
       initialPassengerBalances: Map[Int, Double],
@@ -87,17 +91,33 @@ object Bank:
 
             case None =>
               pendingTransfers.get(rideId) match
-                case Some(_) =>
+                case Some(existing)
+                    if existing == PendingTransfer(passengerId, driverId, amount) =>
                   replyTo ! TransferPrepared(rideId)
 
+                case Some(_) =>
+                  replyTo ! TransferRejected(
+                    PaymentResult(
+                      rideId,
+                      succeeded = false,
+                      "Ride ID was reused for a different transfer."
+                    )
+                  )
+
                 case None =>
+                  val reservedForPassenger = pendingTransfers.values
+                    .filter(_.passengerId == passengerId)
+                    .map(_.amount)
+                    .sum
+                  val availableBalance =
+                    passengerBalances.getOrElse(passengerId, 0.0) - reservedForPassenger
                   val rejectionMessage =
                     if amount <= 0.0 || !java.lang.Double.isFinite(amount) then
                       Some("Invalid fare.")
                     else if !passengerBalances.contains(passengerId) ||
                       !driverBalances.contains(driverId) then
                       Some("Account not found.")
-                    else if passengerBalances(passengerId) < amount then
+                    else if availableBalance < amount then
                       Some("Insufficient funds.")
                     else
                       None

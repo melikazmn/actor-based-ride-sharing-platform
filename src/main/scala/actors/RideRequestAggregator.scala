@@ -4,13 +4,15 @@ import models.RideRequest
 import akka.actor.typed.ActorRef
 import akka.actor.typed.scaladsl.Behaviors
 import akka.actor.typed.Behavior
+import scala.concurrent.duration.*
 
 object RideRequestAggregator:
 
     final case class Prepared(
         request: RideRequest,
         eligible: Boolean,
-        fare: Double
+        fare: Double,
+        preparationFailed: Boolean = false
     )
 
     sealed trait Command
@@ -23,6 +25,8 @@ object RideRequestAggregator:
        result: PricingService.FareCalculated
     ) extends Command
 
+    private case object PreparationTimedOut extends Command
+
     def apply(
       request: RideRequest,
       blacklist: ActorRef[PassengerBlacklist.Command],
@@ -30,6 +34,7 @@ object RideRequestAggregator:
       replyTo: ActorRef[Prepared]
     ): Behavior[Command] =
         Behaviors.setup { context =>
+        context.setReceiveTimeout(3.seconds, PreparationTimedOut)
         val blacklistReplyTo =
             context.messageAdapter[PassengerBlacklist.EligibilityResult](
             BlacklistReply.apply
@@ -71,6 +76,15 @@ object RideRequestAggregator:
                 case FareReply(result)
                     if result.rideId == request.rideId && fare.isEmpty =>
                     waiting(eligibility, Some(result.amount))
+
+                case PreparationTimedOut =>
+                    replyTo ! Prepared(
+                        request,
+                        eligible = false,
+                        fare = 0.0,
+                        preparationFailed = true
+                    )
+                    Behaviors.stopped
 
                 case _ =>
                     Behaviors.same

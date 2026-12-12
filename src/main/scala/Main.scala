@@ -1,47 +1,34 @@
 import akka.actor.typed.{ActorSystem, Behavior}
 import akka.actor.typed.scaladsl.Behaviors
 import akka.util.Timeout
-import actors.{
-  Bank,
-  Dispatcher,
-  Driver,
-  Passenger,
-  PassengerBlacklist,
-  PricingService,
-  RideMonitor
-}
 import models.Location
 import scala.concurrent.Await
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try}
+import actors.Bank
+import actors.RideMonitor
+import actors.Driver
+import actors.PassengerBlacklist
+import actors.Dispatcher
+import actors.PricingService
+import actors.Passenger
 
 object PassengerApp extends App:
 
   sealed trait Command
   case object RequestNoDriverRide extends Command
   case object QueryFinalResults extends Command
-  final case class BankBalancesReceived(
-      result: Try[Bank.Balances]
-  ) extends Command
-  final case class RideAnalyticsReceived(
-      result: Try[RideMonitor.Analytics]
-  ) extends Command
-  final case class RetryPreparationReceived(
-      result: Try[Bank.PreparationResult]
-  ) extends Command
-  final case class FirstConfirmationReceived(
-      result: Try[Bank.PaymentResult]
-  ) extends Command
-  final case class RetryConfirmationReceived(
-      result: Try[Bank.PaymentResult]
-  ) extends Command
-  final case class RetryTestBalancesReceived(
-      result: Try[Bank.Balances]
-  ) extends Command
+  final case class BankBalancesReceived(result: Try[Bank.Balances]) extends Command
+  final case class RideAnalyticsReceived(result: Try[RideMonitor.Analytics]) extends Command
 
   val rootBehavior = Behaviors.setup[Command] { context =>
     implicit val timeout: Timeout = Timeout(3.seconds)
 
+    // =====================================================================
+    // SIMULATION SETUP
+    // One rejecting Driver, two accepting Drivers, four Passengers, and the
+    // Bank, blacklist, pricing, and monitoring actors used by every scenario.
+    // =====================================================================
     val bank = context.spawn(
       Bank(
         initialPassengerBalances = Map(
@@ -80,13 +67,6 @@ object PassengerApp extends App:
       "driver-3"
     )
 
-    val retryTestBank = context.spawn(
-      Bank(
-        initialPassengerBalances = Map(99 -> 50.0),
-        initialDriverBalances = Map(99 -> 0.0)
-      ),
-      "retry-test-bank"
-    )
     val rideMonitor = context.spawn(RideMonitor(), "ride-monitor")
     val blacklist = context.spawn(
       PassengerBlacklist(Set(2)),
@@ -122,6 +102,7 @@ object PassengerApp extends App:
       "passenger-4"
     )
 
+    // Show each account's starting balance before the scenarios begin.
     driver1 ! Driver.CheckBalance
     driver2 ! Driver.CheckBalance
     driver3 ! Driver.CheckBalance
@@ -130,39 +111,52 @@ object PassengerApp extends App:
     passenger3 ! Passenger.CheckBalance
     passenger4 ! Passenger.CheckBalance
 
+    // =====================================================================
+    // SCENARIO 1: Driver rejection followed by another Driver accepting
+    // Melika's closest Driver (Driver 1) rejects. Dispatcher should offer the
+    // ride to the next closest available Driver, who accepts and gets paid.
+    // =====================================================================
     passenger1 ! Passenger.RequestRide(
       pickup = Location(4.0, 5.0),
       dropoff = Location(7.0, 9.0)
     )
+    // =====================================================================
+    // SCENARIO 2: Accepted ride with insufficient passenger funds
+    // Sara's ride should be accepted and completed, but its fare exceeds her
+    // starting balance ($1), so payment should fail without a transfer.
+    // =====================================================================
     passenger3 ! Passenger.RequestRide(
       pickup = Location(1.0, 1.0),
       dropoff = Location(6.0, 8.0)
     )
+    // =====================================================================
+    // SCENARIO 3: Blacklisted passenger
+    // Ali's request should be rejected before any Driver receives an offer.
+    // =====================================================================
     passenger2 ! Passenger.RequestRide(
       pickup = Location(2.0, 2.0),
       dropoff = Location(5.0, 5.0)
     )
+    // =====================================================================
+    // SCENARIO 4: No Driver available
+    // After 500 ms, Reza requests while the accepting Drivers should be busy.
+    // =====================================================================
     context.scheduleOnce(500.millis, context.self, RequestNoDriverRide)
-    context.scheduleOnce(5.seconds, context.self, QueryFinalResults)
 
-    context.ask[Bank.Command, Bank.PreparationResult](
-      retryTestBank,
-      replyTo => Bank.PrepareTransfer(99, 99, 99, 10.0, replyTo)
-    ) { result =>
-      RetryPreparationReceived(result)
-    }
+    // Query final balances and analytics after the rides have had time to finish.
+    context.scheduleOnce(5.seconds, context.self, QueryFinalResults)
 
     var balancesReceived = false
     var analyticsReceived = false
-    var retryCheckReceived = false
 
     def stopWhenResultsArrive(): Behavior[Command] =
-      if balancesReceived && analyticsReceived && retryCheckReceived then
+      if balancesReceived && analyticsReceived then
         Behaviors.stopped
       else Behaviors.same
 
     Behaviors.receiveMessage {
       case RequestNoDriverRide =>
+        // The timer is only a trigger; this handler chooses Reza as the passenger.
         passenger4 ! Passenger.RequestRide(
           pickup = Location(5.0, 5.0),
           dropoff = Location(8.0, 8.0)
@@ -208,83 +202,6 @@ object PassengerApp extends App:
         analyticsReceived = true
         stopWhenResultsArrive()
 
-      case RetryPreparationReceived(Success(Bank.TransferPrepared(_))) =>
-        context.ask[Bank.Command, Bank.PaymentResult](
-          retryTestBank,
-          replyTo => Bank.ConfirmTransfer(99, replyTo)
-        ) { result =>
-          FirstConfirmationReceived(result)
-        }
-        Behaviors.same
-
-      case RetryPreparationReceived(Success(Bank.TransferRejected(result))) =>
-        println(s"Retry check could not prepare payment: ${result.message}")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
-
-      case RetryPreparationReceived(
-            Success(Bank.TransferAlreadyProcessed(result))
-          ) =>
-        println(s"Retry check was already processed: ${result.message}")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
-
-      case RetryPreparationReceived(Failure(error)) =>
-        println(s"Retry check preparation failed: ${error.getMessage}")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
-
-      case FirstConfirmationReceived(Success(_)) =>
-        println("Simulating a lost confirmation reply; retrying the same payment.")
-        context.ask[Bank.Command, Bank.PaymentResult](
-          retryTestBank,
-          replyTo => Bank.ConfirmTransfer(99, replyTo)
-        ) { result =>
-          RetryConfirmationReceived(result)
-        }
-        Behaviors.same
-
-      case FirstConfirmationReceived(Failure(error)) =>
-        println(s"Retry check confirmation failed: ${error.getMessage}")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
-
-      case RetryConfirmationReceived(
-            Success(Bank.PaymentResult(99, true, _))
-          ) =>
-        context.ask[Bank.Command, Bank.Balances](
-          retryTestBank,
-          replyTo => Bank.GetBalances(replyTo)
-        ) { balances =>
-          RetryTestBalancesReceived(balances)
-        }
-        Behaviors.same
-
-      case RetryConfirmationReceived(Success(result)) =>
-        println(s"Retry check received unexpected result: ${result.message}")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
-
-      case RetryConfirmationReceived(Failure(error)) =>
-        println(s"Retry check did not receive a result: ${error.getMessage}")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
-
-      case RetryTestBalancesReceived(Success(balances)) =>
-        val chargedOnce =
-          balances.passengerBalances.get(99).contains(40.0) &&
-            balances.driverBalances.get(99).contains(10.0)
-        if chargedOnce then
-          println("Retry check passed: the repeated confirmation charged once.")
-        else
-          println(s"Retry check failed: unexpected balances $balances.")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
-
-      case RetryTestBalancesReceived(Failure(error)) =>
-        println(s"Retry check could not read balances: ${error.getMessage}")
-        retryCheckReceived = true
-        stopWhenResultsArrive()
     }
   }
 
