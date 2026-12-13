@@ -18,6 +18,7 @@ object PricingService:
   def apply(): Behavior[Command] =
     Behaviors.receiveMessage {
       case CalculateFare(rideId, pickup, dropoff, replyTo) =>
+        // Fare formula: $3 base fare plus $1.50 per Euclidean distance unit.
         val distance = pickup.distance(dropoff)
         val baseFare = 3.0
         val pricePerDistanceUnit = 1.5

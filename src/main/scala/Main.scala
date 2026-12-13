@@ -102,7 +102,7 @@ object PassengerApp extends App:
       "passenger-4"
     )
 
-    // Show each account's starting balance before the scenarios begin.
+    // account's starting balance before the scenarios begin
     driver1 ! Driver.CheckBalance
     driver2 ! Driver.CheckBalance
     driver3 ! Driver.CheckBalance
@@ -114,7 +114,7 @@ object PassengerApp extends App:
     // =====================================================================
     // SCENARIO 1: Driver rejection followed by another Driver accepting
     // Melika's closest Driver (Driver 1) rejects. Dispatcher should offer the
-    // ride to the next closest available Driver, who accepts and gets paid.
+    // ride to the next closest available Driver who accepts and gets paid.
     // =====================================================================
     passenger1 ! Passenger.RequestRide(
       pickup = Location(4.0, 5.0),
@@ -143,7 +143,7 @@ object PassengerApp extends App:
     // =====================================================================
     context.scheduleOnce(500.millis, context.self, RequestNoDriverRide)
 
-    // Query final balances and analytics after the rides have had time to finish.
+    //  final balances and analytics after the rides finish
     context.scheduleOnce(5.seconds, context.self, QueryFinalResults)
 
     var balancesReceived = false
@@ -156,7 +156,7 @@ object PassengerApp extends App:
 
     Behaviors.receiveMessage {
       case RequestNoDriverRide =>
-        // The timer is only a trigger; this handler chooses Reza as the passenger.
+        // this handler chooses Reza as the passenger.
         passenger4 ! Passenger.RequestRide(
           pickup = Location(5.0, 5.0),
           dropoff = Location(8.0, 8.0)

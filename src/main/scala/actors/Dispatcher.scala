@@ -30,7 +30,8 @@ object Dispatcher:
   private final case class RideContext(
       request: RideRequest,
       passenger: ActorRef[Passenger.Command],
-      fare: Option[Double]
+      fare: Option[Double],
+      driverId: Option[Int]
   )
 
   sealed trait Command
@@ -53,18 +54,15 @@ object Dispatcher:
   ) extends Command
 
   private final case class RideCompleted(
-      driverId: Int,
       rideId: Int
   ) extends Command
 
   private final case class PaymentPreparationResolved(
-      driverId: Int,
       rideId: Int,
       result: Try[Bank.PreparationResult]
   ) extends Command
 
   private final case class PaymentConfirmationResolved(
-      driverId: Int,
       rideId: Int,
       result: Try[Bank.PaymentResult]
   ) extends Command
@@ -74,7 +72,6 @@ object Dispatcher:
     case Confirm
 
   private final case class RetryPayment(
-      driverId: Int,
       rideId: Int,
       phase: PaymentPhase
   ) extends Command
@@ -87,9 +84,8 @@ object Dispatcher:
       rideMonitor: ActorRef[RideMonitor.Command]
   ): Behavior[Command] =
 
-    Behaviors.setup {
-      context =>
-        implicit val offerTimeout: Timeout = Timeout(3.seconds)
+    Behaviors.setup { context =>
+      implicit val offerTimeout: Timeout = Timeout(3.seconds)
 
       val aggregatorAdapter =
         context.messageAdapter[RideRequestAggregator.Prepared](
@@ -109,15 +105,16 @@ object Dispatcher:
       var attemptedDriversByRide = Map.empty[Int, Set[Int]]
       var nextRideId = 1
 
-      def paymentIsPending(driverId: Int, rideId: Int): Boolean =
-        drivers
-          .get(driverId)
-          .exists(
-            _.status == DriverStatus.PaymentPending(rideId)
-          ) && ridesById.contains(rideId)
+      def paymentIsPending(rideId: Int): Boolean =
+        ridesById.get(rideId).exists { ride =>
+          ride.driverId.exists { driverId =>
+            drivers.get(driverId).exists(
+              _.status == DriverStatus.PaymentPending(rideId)
+            )
+          }
+        }
 
       def finishRide(
-          driverId: Int,
           rideId: Int,
           paymentResult: Bank.PaymentResult
       ): Unit =
@@ -137,13 +134,15 @@ object Dispatcher:
             )
           }
 
-          drivers.get(driverId).foreach { record =>
-            if record.status == DriverStatus.PaymentPending(rideId) then
-              drivers = drivers.updated(
-                driverId,
-                record.copy(status = DriverStatus.Available)
-              )
-              record.actor ! Driver.RideCompleted
+          ride.driverId.foreach { driverId =>
+            drivers.get(driverId).foreach { record =>
+              if record.status == DriverStatus.PaymentPending(rideId) then
+                drivers = drivers.updated(
+                  driverId,
+                  record.copy(status = DriverStatus.Available)
+                )
+                record.actor ! Driver.RideCompleted
+            }
           }
 
           rideByPassenger -= ride.request.passengerId
@@ -151,10 +150,10 @@ object Dispatcher:
           attemptedDriversByRide -= rideId
         }
 
-      def preparePayment(driverId: Int, rideId: Int): Unit =
+      def preparePayment(rideId: Int): Unit =
         ridesById.get(rideId).foreach { ride =>
-          ride.fare match
-            case Some(fare) =>
+          (ride.driverId, ride.fare) match
+            case (Some(driverId), Some(fare)) =>
               context.ask[Bank.Command, Bank.PreparationResult](
                 bank,
                 replyTo =>
@@ -166,23 +165,26 @@ object Dispatcher:
                     replyTo
                   )
               ) { result =>
-                PaymentPreparationResolved(driverId, rideId, result)
+                PaymentPreparationResolved(rideId, result)
               }
 
-            case None =>
+            case _ =>
               finishRide(
-                driverId,
                 rideId,
-                Bank.PaymentResult(rideId, false, "Fare was not available.")
+                Bank.PaymentResult(
+                  rideId,
+                  false,
+                  "Fare or assigned Driver was not available."
+                )
               )
         }
 
-      def confirmPayment(driverId: Int, rideId: Int): Unit =
+      def confirmPayment(rideId: Int): Unit =
         context.ask[Bank.Command, Bank.PaymentResult](
           bank,
           replyTo => Bank.ConfirmTransfer(rideId, replyTo)
         ) { result =>
-          PaymentConfirmationResolved(driverId, rideId, result)
+          PaymentConfirmationResolved(rideId, result)
         }
 
       def finishUnassignedRide(rideId: Int): Unit =
@@ -193,27 +195,23 @@ object Dispatcher:
           )
           rideByPassenger -= ride.request.passengerId
         }
-      ridesById -= rideId
-      attemptedDriversByRide -= rideId
+        ridesById -= rideId
+        attemptedDriversByRide -= rideId
 
       def offerNextDriver(rideId: Int): Unit =
         ridesById.get(rideId) match
-          case None =>
-            ()
+          case None => ()
 
           case Some(ride) =>
-            val alreadyTried =
-              attemptedDriversByRide.getOrElse(rideId, Set.empty)
-            val nextDriver = drivers.iterator
-              .filter { case (id, record) =>
-                record.status == DriverStatus.Available && !alreadyTried
-                  .contains(id)
-              }
-              .toList
-              .sortBy { case (id, record) =>
-                (record.location.distance(ride.request.pickup), id)
-              }
-              .headOption
+            val alreadyTried = attemptedDriversByRide.getOrElse(rideId, Set.empty)
+
+            val nextDriver = drivers.iterator.filter {
+              case (id, record) =>
+                record.status == DriverStatus.Available && !alreadyTried.contains(id)
+              }.toList.sortBy {
+                case (id, record) =>
+                  (record.location.distance(ride.request.pickup), id)
+              }.headOption
 
             nextDriver match
               case None =>
@@ -237,213 +235,224 @@ object Dispatcher:
                   DriverOfferResolved(driverId, rideId, result)
                 }
 
-      Behaviors.receiveMessage {
-        case RequestRide(passengerId, pickup, dropoff, passenger) =>
-          if rideByPassenger.contains(passengerId) then
-            println(
-              s"Passenger $passengerId already has a pending or active ride."
+      // Request handling: create ride state, then start the Aggregator pattern.
+      def handleRideRequest(request: RequestRide): Behavior[Command] =
+        if rideByPassenger.contains(request.passengerId) then
+          println(
+            s"Passenger ${request.passengerId} already has a pending or active ride."
+          )
+          request.passenger ! Passenger.RideRejected(Passenger.RideRejectionReason.AlreadyHasRide)
+        else
+          val rideRequest = RideRequest(
+            nextRideId,
+            request.passengerId,
+            request.pickup,
+            request.dropoff
+          )
+          nextRideId += 1
+          ridesById = ridesById.updated(
+            rideRequest.rideId,
+            RideContext(rideRequest, request.passenger, None, None)
+          )
+          rideByPassenger = rideByPassenger.updated(request.passengerId, rideRequest.rideId)
+          println(s"Preparing ride ${rideRequest.rideId} for passenger ${rideRequest.passengerId}.")
+
+          context.spawnAnonymous(
+            RideRequestAggregator(
+              rideRequest,
+              blacklist,
+              pricing,
+              aggregatorAdapter
             )
-            passenger ! Passenger.RideRejected(
-              Passenger.RideRejectionReason.AlreadyHasRide
-            )
-          else
-            val request = RideRequest(nextRideId, passengerId, pickup, dropoff)
-            nextRideId += 1
-            ridesById = ridesById.updated(
-              request.rideId,
-              RideContext(request, passenger, None)
-            )
-            rideByPassenger =
-              rideByPassenger.updated(passengerId, request.rideId)
-            println(
-              s"Preparing ride ${request.rideId} for passenger ${request.passengerId}."
-            )
-            context.spawnAnonymous(
-              RideRequestAggregator(
-                request,
-                blacklist,
-                pricing,
-                aggregatorAdapter
+          )
+        Behaviors.same
+
+
+      def handleRidePrepared(prepared: RideRequestAggregator.Prepared): Behavior[Command] =
+        val request = prepared.request
+        ridesById.get(request.rideId) match
+          case Some(ride) =>
+            if prepared.eligible then
+              println(s"Passenger ${request.passengerId} is eligible; fare is ${prepared.fare}.")
+              ridesById = ridesById.updated(
+                request.rideId,
+                ride.copy(fare = Some(prepared.fare))
               )
+              offerNextDriver(request.rideId)
+
+            else if prepared.preparationFailed then
+              println(s"Ride preparation timed out for passenger ${request.passengerId}; rejecting request.")
+              ride.passenger ! Passenger.RideRejected(
+                Passenger.RideRejectionReason.RidePreparationTimedOut
+              )
+              rideByPassenger -= request.passengerId
+              ridesById -= request.rideId
+
+            else
+              println(s"Passenger ${request.passengerId} is blacklisted.")
+              ride.passenger ! Passenger.RideRejected(
+                Passenger.RideRejectionReason.PassengerBlacklisted
+              )
+              rideByPassenger -= request.passengerId
+              ridesById -= request.rideId
+          case _ =>
+            println(s"Ignoring stale preparation result for ride ${request.rideId}.")
+        Behaviors.same
+
+
+      def handleDriverOfferResolved(resolution: DriverOfferResolved
+      ): Behavior[Command] =
+        val driverId = resolution.driverId
+        val rideId = resolution.rideId
+
+        resolution.result match
+          case Success(Driver.OfferAccepted) =>
+            drivers.get(driverId) match
+              case Some(record)
+                  if record.status == DriverStatus.Offered(rideId) =>
+                    ridesById.get(rideId).foreach { ride =>
+                      drivers = drivers.updated(
+                        driverId,
+                        record.copy(status = DriverStatus.OnTrip(rideId))
+                      )
+                      ridesById = ridesById.updated(
+                        rideId,
+                        ride.copy(driverId = Some(driverId))
+                      )
+                      println(s"Driver $driverId accepted ride $rideId.")
+                      ride.passenger ! Passenger.RideAccepted
+                      // Each accepted ride has a fixed simulated duration of two seconds.
+                      context.scheduleOnce(
+                        2.seconds,
+                        context.self,
+                        RideCompleted(rideId)
+                      )
+                    }
+              case _ =>
+                println(
+                  s"Ignoring stale acceptance from driver $driverId for ride $rideId."
+                )
+
+          case Success(Driver.OfferRejected) =>
+            makeDriverAvailableAgain(driverId, rideId)
+            println(
+              s"Driver $driverId rejected ride $rideId; trying the next driver."
             )
-          Behaviors.same
+            offerNextDriver(rideId)
+
+          case Failure(_) =>
+            makeDriverAvailableAgain(driverId, rideId)
+            // An unanswered offer times out and is treated as a rejection;
+            // the Dispatcher then tries the next closest available Driver.
+            println(
+              s"Driver $driverId did not answer ride $rideId; treating it as a rejection."
+            )
+            offerNextDriver(rideId)
+
+        Behaviors.same
+
+      def makeDriverAvailableAgain(driverId: Int, rideId: Int): Unit =
+        drivers.get(driverId).foreach { record =>
+          if record.status == DriverStatus.Offered(rideId) then
+            drivers = drivers.updated(
+              driverId,
+              record.copy(status = DriverStatus.Available)
+            )
+        }
+
+
+      def handleRideCompleted(rideId: Int): Behavior[Command] =
+        ridesById.get(rideId).flatMap(_.driverId) match
+          case Some(driverId)
+              if drivers.get(driverId).exists(
+                _.status == DriverStatus.OnTrip(rideId)
+              ) =>
+                drivers = drivers.updated(
+                  driverId,
+                  drivers(driverId).copy(status = DriverStatus.PaymentPending(rideId))
+                )
+                println(s"Ride $rideId completed; preparing its payment.")
+                preparePayment(rideId)
+          case _ =>
+            println(s"Ignoring stale completion for ride $rideId.")
+        Behaviors.same
+
+      // Payment handshake: prepare, confirm, and retry after missing acknowledgements.
+      def handlePaymentPreparation(
+          resolution: PaymentPreparationResolved
+      ): Behavior[Command] =
+        resolution.result match
+          case Success(Bank.TransferPrepared(_)) =>
+            println(
+              s"Bank prepared payment for ride ${resolution.rideId}; confirming it."
+            )
+            confirmPayment(resolution.rideId)
+
+          case Success(Bank.TransferRejected(result)) =>
+            finishRide(resolution.rideId, result)
+
+          case Success(Bank.TransferAlreadyProcessed(result)) =>
+            finishRide(resolution.rideId, result)
+
+          case Failure(_) =>
+            if paymentIsPending(resolution.rideId) then
+              println(
+                s"No preparation acknowledgement for ride ${resolution.rideId}; retrying."
+              )
+              context.scheduleOnce(
+                1.second,
+                context.self,
+                RetryPayment(resolution.rideId, PaymentPhase.Prepare)
+              )
+        Behaviors.same
+
+      def handlePaymentConfirmation(
+          resolution: PaymentConfirmationResolved
+      ): Behavior[Command] =
+        resolution.result match
+          case Success(result) =>
+            finishRide(resolution.rideId, result)
+
+          case Failure(_) =>
+            if paymentIsPending(resolution.rideId) then
+              println(
+                s"No payment acknowledgement for ride ${resolution.rideId}; retrying."
+              )
+              context.scheduleOnce(
+                1.second,
+                context.self,
+                RetryPayment(resolution.rideId, PaymentPhase.Confirm)
+              )
+        Behaviors.same
+
+      def handlePaymentRetry(rideId: Int, phase: PaymentPhase): Behavior[Command] =
+        if paymentIsPending(rideId) then
+          phase match
+            case PaymentPhase.Prepare => preparePayment(rideId)
+            case PaymentPhase.Confirm => confirmPayment(rideId)
+        Behaviors.same
+
+
+      Behaviors.receiveMessage {
+        case request: RequestRide =>
+          handleRideRequest(request)
 
         case RidePrepared(prepared) =>
-          val request = prepared.request
-          ridesById.get(request.rideId) match
-            case Some(ride)
-                if ride.request.passengerId == request.passengerId =>
-              if prepared.eligible then
-                println(
-                  s"Passenger ${request.passengerId} is eligible; fare is ${prepared.fare}."
-                )
-                ridesById = ridesById.updated(
-                  request.rideId,
-                  ride.copy(fare = Some(prepared.fare))
-                )
-                offerNextDriver(request.rideId)
-              else if prepared.preparationFailed then
-                println(
-                  s"Ride preparation timed out for passenger ${request.passengerId}; rejecting request."
-                )
-                ride.passenger ! Passenger.RideRejected(
-                  Passenger.RideRejectionReason.RidePreparationTimedOut
-                )
-                rideByPassenger -= request.passengerId
-                ridesById -= request.rideId
-              else
-                println(s"Passenger ${request.passengerId} is blacklisted.")
-                ride.passenger ! Passenger.RideRejected(
-                  Passenger.RideRejectionReason.PassengerBlacklisted
-                )
-                rideByPassenger -= request.passengerId
-                ridesById -= request.rideId
-            case _ =>
-              println(
-                s"Ignoring stale preparation result for ride ${request.rideId}."
-              )
-          Behaviors.same
+          handleRidePrepared(prepared)
 
-        case DriverOfferResolved(
-              driverId,
-              rideId,
-              Success(Driver.OfferAccepted)
-            ) =>
-          drivers.get(driverId) match
-            case Some(record)
-                if record.status == DriverStatus.Offered(rideId) =>
-              drivers = drivers.updated(
-                driverId,
-                record.copy(status = DriverStatus.OnTrip(rideId))
-              )
-              ridesById.get(rideId).foreach { ride =>
-                println(s"Driver $driverId accepted ride $rideId.")
-                ride.passenger ! Passenger.RideAccepted
-                context.scheduleOnce(
-                  2.seconds,
-                  context.self,
-                  RideCompleted(driverId, rideId)
-                )
-              }
-            case _ =>
-              println(
-                s"Ignoring stale acceptance from driver $driverId for ride $rideId."
-              )
-          Behaviors.same
+        case resolution: DriverOfferResolved =>
+          handleDriverOfferResolved(resolution)
 
-        case RideCompleted(driverId, rideId) =>
-          drivers.get(driverId) match
-            case Some(record) if record.status == DriverStatus.OnTrip(rideId) =>
-              drivers = drivers.updated(
-                driverId,
-                record.copy(status = DriverStatus.PaymentPending(rideId))
-              )
-              println(s"Ride $rideId completed; preparing its payment.")
-              preparePayment(driverId, rideId)
-            case _ =>
-              println(
-                s"Ignoring stale completion for ride $rideId from driver $driverId."
-              )
-          Behaviors.same
+        case RideCompleted(rideId) =>
+          handleRideCompleted(rideId)
 
-        case PaymentPreparationResolved(
-              driverId,
-              rideId,
-              Success(Bank.TransferPrepared(_))
-            ) =>
-          println(s"Bank prepared payment for ride $rideId; confirming it.")
-          confirmPayment(driverId, rideId)
-          Behaviors.same
+        case resolution: PaymentPreparationResolved =>
+          handlePaymentPreparation(resolution)
 
-        case PaymentPreparationResolved(
-              driverId,
-              rideId,
-              Success(Bank.TransferRejected(result))
-            ) =>
-          finishRide(driverId, rideId, result)
-          Behaviors.same
+        case resolution: PaymentConfirmationResolved =>
+          handlePaymentConfirmation(resolution)
 
-        case PaymentPreparationResolved(
-              driverId,
-              rideId,
-              Success(Bank.TransferAlreadyProcessed(result))
-            ) =>
-          finishRide(driverId, rideId, result)
-          Behaviors.same
-
-        case PaymentPreparationResolved(driverId, rideId, Failure(_)) =>
-          if paymentIsPending(driverId, rideId) then
-            println(
-              s"No preparation acknowledgement for ride $rideId; retrying."
-            )
-            context.scheduleOnce(
-              1.second,
-              context.self,
-              RetryPayment(driverId, rideId, PaymentPhase.Prepare)
-            )
-          Behaviors.same
-
-        case PaymentConfirmationResolved(
-              driverId,
-              rideId,
-              Success(result)
-            ) =>
-          finishRide(driverId, rideId, result)
-          Behaviors.same
-
-        case PaymentConfirmationResolved(
-              driverId,
-              rideId,
-              Failure(_)
-            ) =>
-          if paymentIsPending(driverId, rideId) then
-            println(
-              s"No payment acknowledgement for ride $rideId; retrying."
-            )
-            context.scheduleOnce(
-              1.second,
-              context.self,
-              RetryPayment(driverId, rideId, PaymentPhase.Confirm)
-            )
-          Behaviors.same
-
-        case RetryPayment(driverId, rideId, phase) =>
-          if paymentIsPending(driverId, rideId) then
-            phase match
-              case PaymentPhase.Prepare => preparePayment(driverId, rideId)
-              case PaymentPhase.Confirm => confirmPayment(driverId, rideId)
-          Behaviors.same
-
-        case DriverOfferResolved(
-              driverId,
-              rideId,
-              Success(Driver.OfferRejected)
-            ) =>
-          drivers.get(driverId).foreach { record =>
-            if record.status == DriverStatus.Offered(rideId) then
-              drivers = drivers.updated(
-                driverId,
-                record.copy(status = DriverStatus.Available)
-              )
-          }
-          println(
-            s"Driver $driverId rejected ride $rideId; trying the next driver."
-          )
-          offerNextDriver(rideId)
-          Behaviors.same
-
-        case DriverOfferResolved(driverId, rideId, Failure(_)) =>
-          drivers.get(driverId).foreach { record =>
-            if record.status == DriverStatus.Offered(rideId) then
-              drivers = drivers.updated(
-                driverId,
-                record.copy(status = DriverStatus.Available)
-              )
-          }
-          println(
-            s"Driver $driverId did not answer ride $rideId; treating it as a rejection."
-          )
-          offerNextDriver(rideId)
-          Behaviors.same
+        case RetryPayment(rideId, phase) =>
+          handlePaymentRetry(rideId, phase)
       }
     }

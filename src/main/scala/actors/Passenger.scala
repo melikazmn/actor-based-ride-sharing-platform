@@ -7,13 +7,13 @@ import models.Location
 
 object Passenger:
 
-  sealed trait Command
-
   enum RideRejectionReason:
     case NoDriverAvailable
     case AlreadyHasRide
     case PassengerBlacklisted
     case RidePreparationTimedOut
+
+  sealed trait Command
 
   final case class RequestRide(pickup: Location,dropoff: Location) extends Command
   case object CheckBalance extends Command
@@ -29,11 +29,10 @@ object Passenger:
       bank: ActorRef[Bank.Command]
   ): Behavior[Command] =
     Behaviors.setup { context =>
-      val bankReplyTo = context.messageAdapter[Bank.AccountBalance](
-        BalanceReceived.apply
-      )
+      val bankReplyTo = context.messageAdapter[Bank.AccountBalance](BalanceReceived.apply)
 
       Behaviors.receiveMessage {
+
         case RequestRide(pickup, dropoff) =>
           println(s"Passenger $id ($name) requested a ride.")
           dispatcher ! Dispatcher.RequestRide(

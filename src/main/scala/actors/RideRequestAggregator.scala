@@ -8,87 +8,89 @@ import scala.concurrent.duration.*
 
 object RideRequestAggregator:
 
-    final case class Prepared(
-        request: RideRequest,
-        eligible: Boolean,
-        fare: Double,
-        preparationFailed: Boolean = false
-    )
+  final case class Prepared(
+      request: RideRequest,
+      eligible: Boolean,
+      fare: Double,
+      preparationFailed: Boolean = false
+  )
 
-    sealed trait Command
+  sealed trait Command
 
-    private final case class BlacklistReply(
-        result: PassengerBlacklist.EligibilityResult
-    ) extends Command
+  private final case class BlacklistReply(
+      result: PassengerBlacklist.EligibilityResult
+  ) extends Command
 
-    private final case class FareReply(
-       result: PricingService.FareCalculated
-    ) extends Command
+  private final case class FareReply(
+      result: PricingService.FareCalculated
+  ) extends Command
 
-    private case object PreparationTimedOut extends Command
+  private case object PreparationTimedOut extends Command
 
-    def apply(
+  def apply(
       request: RideRequest,
       blacklist: ActorRef[PassengerBlacklist.Command],
       pricing: ActorRef[PricingService.Command],
       replyTo: ActorRef[Prepared]
-    ): Behavior[Command] =
-        Behaviors.setup { context =>
-        context.setReceiveTimeout(3.seconds, PreparationTimedOut)
-        val blacklistReplyTo =
-            context.messageAdapter[PassengerBlacklist.EligibilityResult](
-            BlacklistReply.apply
-            )
+  ): Behavior[Command] =
+    Behaviors.setup { context =>
 
-        val fareReplyTo =
-            context.messageAdapter[PricingService.FareCalculated](
-            FareReply.apply
-            )
+      context.setReceiveTimeout(3.seconds, PreparationTimedOut)
 
-        blacklist ! PassengerBlacklist.CheckEligibility(
-            request.rideId,
-            request.passengerId,
-            blacklistReplyTo
+      val blacklistReplyTo =
+        context.messageAdapter[PassengerBlacklist.EligibilityResult](
+          BlacklistReply.apply
         )
 
-        pricing ! PricingService.CalculateFare(
-            request.rideId,
-            request.pickup,
-            request.dropoff,
-            fareReplyTo
+      val fareReplyTo =
+        context.messageAdapter[PricingService.FareCalculated](
+          FareReply.apply
         )
 
-        def waiting(
-            eligibility: Option[Boolean],
-            fare: Option[Double]
-        ): Behavior[Command] =
-            (eligibility, fare) match
-            case (Some(isEligible), Some(amount)) =>
-                replyTo ! Prepared(request, isEligible, amount)
+      blacklist ! PassengerBlacklist.CheckEligibility(
+        request.rideId,
+        request.passengerId,
+        blacklistReplyTo
+      )
+
+      pricing ! PricingService.CalculateFare(
+        request.rideId,
+        request.pickup,
+        request.dropoff,
+        fareReplyTo
+      )
+
+      def waiting(
+          eligibility: Option[Boolean],
+          fare: Option[Double]
+      ): Behavior[Command] =
+        (eligibility, fare) match
+          case (Some(isEligible), Some(amount)) =>
+            replyTo ! Prepared(request, isEligible, amount)
+            Behaviors.stopped
+
+          case _ =>
+            Behaviors.receiveMessage {
+              case BlacklistReply(result)
+                  if result.rideId == request.rideId && eligibility.isEmpty =>
+                waiting(Some(result.eligible), fare)
+
+              case FareReply(result)
+                  if result.rideId == request.rideId && fare.isEmpty =>
+                waiting(eligibility, Some(result.amount))
+
+              case PreparationTimedOut =>
+                replyTo ! Prepared(
+                  request,
+                  eligible = false,
+                  fare = 0.0,
+                  preparationFailed = true
+                )
                 Behaviors.stopped
 
-            case _ =>
-                Behaviors.receiveMessage {
-                case BlacklistReply(result)
-                    if result.rideId == request.rideId && eligibility.isEmpty =>
-                    waiting(Some(result.eligible), fare)
+              case _ =>
+                Behaviors.same
+            }
 
-                case FareReply(result)
-                    if result.rideId == request.rideId && fare.isEmpty =>
-                    waiting(eligibility, Some(result.amount))
-
-                case PreparationTimedOut =>
-                    replyTo ! Prepared(
-                        request,
-                        eligible = false,
-                        fare = 0.0,
-                        preparationFailed = true
-                    )
-                    Behaviors.stopped
-
-                case _ =>
-                    Behaviors.same
-                }
-
-        waiting(None, None)
+      waiting(None, None)
     }
